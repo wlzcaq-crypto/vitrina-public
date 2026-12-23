@@ -32,21 +32,27 @@ jobs:
           gh api "repos/$FROM/releases?per_page=100" --jq 'map(select(.draft|not))|sort_by(.published_at)' > all.json
           LATEST=$(gh api "repos/$FROM/releases/latest" --jq .tag_name)
           N=$(jq length all.json)
+          # загрузка на GitHub иногда обрывается по времени: повторяем
+          retry() { for n in 1 2 3 4 5; do "$@" && return 0; echo "Повтор $n: $*"; sleep $((n*20)); done; return 1; }
           for i in $(seq 0 $((N-1))); do
             R=$(jq -c ".[$i]" all.json); TAG=$(jq -r .tag_name <<<"$R"); WANT=$(jq '.assets|length' <<<"$R")
             HAVE=$(gh api "repos/$TO/releases?per_page=100" --jq "[.[]|select(.tag_name==\"$TAG\" and (.draft|not))|.assets|length]|add // -1")
             if [ "$HAVE" = "$WANT" ]; then echo "$TAG уже есть"; continue; fi
-            rm -rf f; mkdir f; [ "$WANT" = 0 ] || gh release download "$TAG" --repo "$FROM" --dir f
-            [ "$HAVE" = -1 ] || gh release delete "$TAG" --repo "$TO" --yes
+            rm -rf f; mkdir f; [ "$WANT" = 0 ] || retry gh release download "$TAG" --repo "$FROM" --dir f --clobber
+            # недокачанный релиз или черновик от прошлого обрыва удаляем и создаём заново
+            for id in $(gh api "repos/$TO/releases?per_page=100" --jq ".[]|select(.tag_name==\"$TAG\")|.id"); do gh api -X DELETE "repos/$TO/releases/$id"; done
             { jq -r '.body // ""' <<<"$R"; printf '\n\n_Версия вышла %s._\n' "$(date -d "$(jq -r .published_at <<<"$R")" +%d.%m.%Y)"; } > notes.md
             A=(); [ "$(jq -r .prerelease <<<"$R")" = true ] && A+=(--prerelease)
-            [ "$TAG" = "$LATEST" ] && A+=(--latest) || A+=(--latest=false)
+            gh release create "$TAG" --draft --repo "$TO" --target "$GITHUB_SHA" --title "$(jq -r '.name // .tag_name' <<<"$R")" --notes-file notes.md "${A[@]}"
             shopt -s nullglob
-            gh release create "$TAG" f/* --repo "$TO" --target "$GITHUB_SHA" --title "$(jq -r '.name // .tag_name' <<<"$R")" --notes-file notes.md "${A[@]}"
+            for file in f/*; do retry gh release upload "$TAG" "$file" --repo "$TO" --clobber; done
+            [ "$TAG" = "$LATEST" ] && L1=--latest || L1=--latest=false
+            retry gh release edit "$TAG" --repo "$TO" --draft=false "$L1"
           done
           rm -rf f
           # сверка: имя, размер и контрольная сумма каждого файла
           L() { gh api "repos/$1/releases?per_page=100" --jq '.[]|select(.draft|not)|.tag_name as $t|.assets[]|[$t,.name,(.size|tostring),(.digest//"")]|join(" ")' | sort; }
           L "$FROM" > a.txt; L "$TO" > b.txt; wc -l a.txt b.txt
           diff a.txt b.txt && echo "Все файлы совпали"
+          retry gh release edit "$LATEST" --repo "$TO" --latest
           echo "Последняя: $(gh api "repos/$TO/releases/latest" --jq .tag_name)"
