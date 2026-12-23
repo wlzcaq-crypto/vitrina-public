@@ -1,0 +1,50 @@
+# Разовый перенос релизов из прежнего репозитория: те же файлы и описания. Уже перенесённые пропускает. После переезда удалить.
+name: Перенос релизов
+
+on:
+  workflow_dispatch:
+    inputs:
+      from:
+        description: 'Откуда'
+        default: wlzcaq-crypto/vitrina
+
+permissions:
+  contents: write
+
+concurrency:
+  group: copy-releases
+
+jobs:
+  copy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      GH_TOKEN: ${{ github.token }}
+      FROM: ${{ inputs.from }}
+      TO: ${{ github.repository }}
+    steps:
+      - name: Перенести
+        run: |
+          set -euo pipefail
+          [ "$FROM" != "$TO" ] || { echo "Откуда и куда совпали"; exit 1; }
+          gh api "repos/$FROM/releases?per_page=100" --jq 'map(select(.draft|not))|sort_by(.published_at)' > all.json
+          LATEST=$(gh api "repos/$FROM/releases/latest" --jq .tag_name)
+          N=$(jq length all.json)
+          for i in $(seq 0 $((N-1))); do
+            R=$(jq -c ".[$i]" all.json); TAG=$(jq -r .tag_name <<<"$R"); WANT=$(jq '.assets|length' <<<"$R")
+            HAVE=$(gh api "repos/$TO/releases?per_page=100" --jq "[.[]|select(.tag_name==\"$TAG\" and (.draft|not))|.assets|length]|add // -1")
+            if [ "$HAVE" = "$WANT" ]; then echo "$TAG уже есть"; continue; fi
+            rm -rf f; mkdir f; [ "$WANT" = 0 ] || gh release download "$TAG" --repo "$FROM" --dir f
+            [ "$HAVE" = -1 ] || gh release delete "$TAG" --repo "$TO" --yes
+            { jq -r '.body // ""' <<<"$R"; printf '\n\n_Версия вышла %s._\n' "$(date -d "$(jq -r .published_at <<<"$R")" +%d.%m.%Y)"; } > notes.md
+            A=(); [ "$(jq -r .prerelease <<<"$R")" = true ] && A+=(--prerelease)
+            [ "$TAG" = "$LATEST" ] && A+=(--latest) || A+=(--latest=false)
+            shopt -s nullglob
+            gh release create "$TAG" f/* --repo "$TO" --target "$GITHUB_SHA" --title "$(jq -r '.name // .tag_name' <<<"$R")" --notes-file notes.md "${A[@]}"
+          done
+          rm -rf f
+          # сверка: имя, размер и контрольная сумма каждого файла
+          L() { gh api "repos/$1/releases?per_page=100" --jq '.[]|select(.draft|not)|.tag_name as $t|.assets[]|[$t,.name,(.size|tostring),(.digest//"")]|join(" ")' | sort; }
+          L "$FROM" > a.txt; L "$TO" > b.txt; wc -l a.txt b.txt
+          diff a.txt b.txt && echo "Все файлы совпали"
+          echo "Последняя: $(gh api "repos/$TO/releases/latest" --jq .tag_name)"
