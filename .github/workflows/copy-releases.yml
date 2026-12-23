@@ -2,6 +2,8 @@
 name: Перенос релизов
 
 on:
+  schedule:
+    - cron: '17 * * * *' # новые версии до переезда подхватываются сами
   workflow_dispatch:
     inputs:
       from:
@@ -20,13 +22,13 @@ jobs:
     timeout-minutes: 120
     env:
       GH_TOKEN: ${{ github.token }}
-      FROM: ${{ inputs.from }}
+      FROM: ${{ inputs.from || 'wlzcaq-crypto/vitrina' }}
       TO: ${{ github.repository }}
     steps:
       - name: Перенести
         run: |
           set -euo pipefail
-          [ "$FROM" != "$TO" ] || { echo "Откуда и куда совпали"; exit 1; }
+          [ "$FROM" != "$TO" ] || { echo "Переезд закончен, переносить нечего"; exit 0; }
           gh api "repos/$FROM/releases?per_page=100" --jq 'map(select(.draft|not))|sort_by(.published_at)' > all.json
           LATEST=$(gh api "repos/$FROM/releases/latest" --jq .tag_name)
           N=$(jq length all.json)
